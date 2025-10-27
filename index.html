@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Exoplanet Program — Cinematic</title>
+<style>
+  :root { --hud:#00ff66; --ink:#c5ffd8; --panel:rgba(3,10,12,0.82); }
+  html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;background:#01030a;image-rendering:pixelated}
+  /* minimal controls */
+  #ui{position:fixed;left:16px;top:16px;z-index:40;display:flex;gap:8px;flex-wrap:wrap}
+  .btn{background:transparent;color:var(--hud);border:1px solid var(--hud);padding:6px 10px;border-radius:8px;cursor:pointer}
+  .btn:hover{background:var(--hud);color:#00190a}
+  /* Mission panel (clickable toggles) */
+  #mission{
+    position:fixed; right:16px; bottom:16px; z-index:60; width:260px;
+    background:var(--panel); border:2px solid var(--hud); border-radius:10px; padding:10px; display:none;
+  }
+  #mission h4{margin:0 0 8px 0; color:var(--hud)}
+  .mstep{display:flex; align-items:center; gap:8px; margin:6px 0; cursor:pointer; user-select:none}
+  .box{width:16px; height:16px; border:1px solid var(--hud); border-radius:4px; display:inline-grid; place-items:center; color:#00190a; background:transparent; font-weight:700}
+  .mstep.done .box{background:var(--hud)}
+  .mstep span.lbl{flex:1; color:#b8ffd0}
+  #status{position:fixed; left:50%; top:8px; transform:translateX(-50%); color:var(--hud); z-index:30}
+  /* cinematic bars */
+  .bars::before,.bars::after{content:""; position:fixed; left:0; right:0; height:56px; background:#000; z-index:20; pointer-events:none}
+  .bars::before{top:0} .bars::after{bottom:0}
+</style>
+</head>
+<body class="bars">
+<canvas id="c"></canvas>
+
+<div id="ui">
+  <button class="btn" id="skipBtn">Skip ▶</button>
+  <button class="btn" id="restartBtn">Restart ⟲</button>
+</div>
+
+<div id="mission">
+  <h4>Surface Mission</h4>
+  <div class="mstep" data-id="1"><div class="box">✓</div><span class="lbl">1) Insert Orbit</span></div>
+  <div class="mstep" data-id="2"><div class="box">✓</div><span class="lbl">2) Atmospheric Entry</span></div>
+  <div class="mstep" data-id="3"><div class="box">✓</div><span class="lbl">3) Touchdown Confirmed</span></div>
+  <div class="mstep" data-id="4"><div class="box">✓</div><span class="lbl">4) Deploy Satellite</span></div>
+  <div class="mstep" data-id="5"><div class="box">✓</div><span class="lbl">5) Surface Scan & Samples</span></div>
+</div>
+
+<div id="status">Exoplanet Program</div>
+
+<script>
+/* =============== Setup =============== */
+let scene = 1; // 1..11 (no text HUD)
+let t=0, last=performance.now();
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d',{alpha:false});
+let DPR = window.devicePixelRatio || 1;
+function resize(){
+  DPR = window.devicePixelRatio || 1;
+  canvas.width  = Math.floor(innerWidth*DPR);
+  canvas.height = Math.floor(innerHeight*DPR);
+  canvas.style.width  = innerWidth+'px';
+  canvas.style.height = innerHeight+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.imageSmoothingEnabled=false;
+  initStars(); terrain=null; initDust(); initWind();
+}
+addEventListener('resize',resize);
+
+/* controls */
+const skipBtn=document.getElementById('skipBtn');
+const restartBtn=document.getElementById('restartBtn');
+skipBtn.onclick=()=>{scene=10; showMission(true);};
+restartBtn.onclick=()=>{scene=1; resetFX(); showMission(false);};
+document.addEventListener('click',e=>{
+  if(e.target.classList && e.target.classList.contains('btn')) return;
+  if(scene<11) scene++;
+});
+document.addEventListener('keydown',e=>{
+  if(e.key===' '||e.key==='Enter'){ if(scene<11) scene++; }
+  if(e.key.toLowerCase()==='s'){ scene=10; showMission(true); }
+  if(e.key.toLowerCase()==='r'){ scene=1; resetFX(); showMission(false); }
+});
+
+/* =============== Data =============== */
+const AU = 1.495978707e11, SIGMA = 5.670374419e-8;
+const world = {
+  name:"W7-21", seed:721, skyTint:[8,18,40], surfaceTint:[140,150,165],
+  radius_m:1.055169055e7, mass_kg:2.5680417e25, gravity:15.38,
+  period_days:17.8, r_m:1.26e10, r_AU:0.0842,
+  Rstar_m:1.8e8, Mstar_kg:5.0e29, Lstar_W:1.76e25, Tstar_K:3500,
+  flux_planet_Wm2:8500, albedo:0.27
+};
+function Teq_fromFlux(A,F){ return Math.pow((1-A)*F/(4*SIGMA),0.25); }
+let targetTemp = Teq_fromFlux(world.albedo, world.flux_planet_Wm2); // ~410K
+let surfaceTemp = 273;
+
+/* =============== Look-around & camera sway =============== */
+let lookOffset=0, lookTarget=0, sway=0;
+addEventListener('mousemove', e=>{
+  // Stronger range now
+  lookTarget = (e.clientX/innerWidth - 0.5) * 220; // -110..+110 px
+});
+addEventListener('keydown', e=>{
+  if(e.key==='ArrowLeft'||e.key==='a') lookTarget -= 20;
+  if(e.key==='ArrowRight'||e.key==='d') lookTarget += 20;
+});
+function updateLook(dt){
+  lookOffset += (lookTarget - lookOffset) * 0.12;
+  sway += dt*0.0018; // gentle bob
+}
+
+/* =============== Stars =============== */
+const starLayers=[
+  {count:160,speed:0.05,size:[0.8,1.6],stars:[]},
+  {count:130,speed:0.10,size:[1.0,2.0],stars:[]},
+  {count:100,speed:0.18,size:[1.2,2.6],stars:[]}
+];
+function initStars(){
+  const w=canvas.width/DPR,h=canvas.height/DPR;
+  for(const L of starLayers){
+    L.stars=[];
+    for(let i=0;i<L.count;i++){
+      L.stars.push({x:Math.random()*w,y:Math.random()*h,s:0.8+Math.random()*2,p:Math.random()*Math.PI*2});
+    }
+  }
+}
+function drawStars(mult, tint=[8,18,40], par=0){
+  const w=canvas.width/DPR,h=canvas.height/DPR;
+  const sky=ctx.createLinearGradient(0,0,0,h);
+  sky.addColorStop(0,`rgb(${tint[0]},${tint[1]},${tint[2]})`);
+  sky.addColorStop(0.55,`rgb(${(tint[0]*0.7)|0},${(tint[1]*0.7)|0},${(tint[2]*0.9)|0})`);
+  sky.addColorStop(1,'#02050d'); ctx.fillStyle=sky; ctx.fillRect(0,0,w,h);
+
+  // faint spiral nebula for depth
+  const cx=w*0.25+par*0.2, cy=h*0.3;
+  for(let i=0;i<120;i++){
+    const a=i*0.23+(t*0.00008), r=2+i*1.7, x=cx+Math.cos(a)*r, y=cy+Math.sin(a)*r;
+    const al=0.32-i*0.0024; if(al<=0) break;
+    ctx.fillStyle=`rgba(170,150,255,${al})`; ctx.fillRect(Math.round(x),Math.round(y),1.5,1.5);
+  }
+  for(const L of starLayers){
+    for(const s of L.stars){
+      s.y += L.speed*mult; if(s.y>h+2){ s.y=-2; s.x=Math.random()*w; }
+      const tw = 0.5+0.5*Math.sin(t*0.002+s.p);
+      ctx.globalAlpha=0.6+0.4*tw; ctx.fillStyle='#fff';
+      ctx.fillRect(Math.round(s.x+par*0.05), Math.round(s.y), s.s, s.s);
+    }
+  }
+  ctx.globalAlpha=1;
+}
+
+/* =============== Background planets and star =============== */
+function drawBandPlanet(cx,cy,R,colors,bands){
+  for(let r=R+40;r>R;r-=6){ ctx.fillStyle='rgba(255,255,255,0.02)'; ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.fill(); }
+  const grd=ctx.createRadialGradient(cx-R*0.35,cy-R*0.35,R*0.2,cx,cy,R);
+  grd.addColorStop(0,colors[1]); grd.addColorStop(1,colors[2]);
+  ctx.fillStyle=grd; ctx.beginPath(); ctx.arc(cx,cy,R,0,Math.PI*2); ctx.fill();
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,R-1,0,Math.PI*2); ctx.clip();
+  for(let i=0;i<bands;i++){
+    const y=cy+(i/bands*2-1)*(R*0.85);
+    const h=Math.max(1.5,R*0.06*(1-Math.abs((i/bands*2-1))));
+    ctx.fillStyle=i%2? colors[0]:colors[1];
+    ctx.globalAlpha=0.35+0.25*Math.cos(i*1.2);
+    ctx.fillRect(cx-R,y-h/2,R*2,h);
+  }
+  ctx.restore(); ctx.globalAlpha=1;
+}
+function drawStarBody(sx,sy,SR){
+  for(let r=SR+140;r>SR;r-=10){ ctx.fillStyle='rgba(255,180,100,0.03)'; ctx.beginPath(); ctx.arc(sx,sy,r,0,Math.PI*2); ctx.fill(); }
+  const grd=ctx.createRadialGradient(sx-SR*0.3, sy-SR*0.3, SR*0.2, sx,sy,SR);
+  grd.addColorStop(0,'#ffcc88'); grd.addColorStop(1,'#c4652a');
+  ctx.fillStyle=grd; ctx.beginPath(); ctx.arc(sx,sy,SR,0,Math.PI*2); ctx.fill();
+}
+
+/* =============== Cooler ship + exhaust =============== */
+let exhaust=[];
+function drawShipCool(cx,cy,scale=1,thrust=false){
+  ctx.save(); ctx.translate(cx,cy); ctx.scale(scale,scale); ctx.rotate(Math.sin(t*0.015)*0.03);
+  ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.ellipse(0,36,64,18,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#a7c8d6'; ctx.beginPath(); ctx.moveTo(0,-28); ctx.lineTo(24,-8); ctx.lineTo(30,12); ctx.lineTo(-30,12); ctx.lineTo(-24,-8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#2bd9ff'; ctx.beginPath(); ctx.ellipse(0,-6,14,10,0,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.35)'; ctx.lineWidth=1; ctx.beginPath(); ctx.arc(0,-6,14,0,Math.PI*2); ctx.stroke();
+  ctx.fillStyle='#8aa6b5'; ctx.fillRect(-34,8,16,10); ctx.fillRect(18,8,16,10);
+  ctx.fillStyle='#506777'; ctx.fillRect(-32,10,12,6); ctx.fillRect(20,10,12,6);
+  ctx.fillStyle='#9fb8c7'; ctx.fillRect(-46,6,10,6); ctx.fillRect(36,6,10,6);
+  ctx.fillStyle='#cfe6f0'; ctx.fillRect(-4,-26,8,8);
+  if(thrust){
+    for(let i=0;i<3;i++){ const f=(Math.sin((t*0.02)+i)*0.5+0.5);
+      ctx.fillStyle=`rgba(90,220,255,${0.35+0.4*f})`;
+      ctx.beginPath(); ctx.ellipse(-50,9,8+8*f,12+12*f,0,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(50,9,8+8*f,12+12*f,0,0,Math.PI*2); ctx.fill();
+    }
+    exhaust.push({x:cx-56,y:cy+9,vx:-2.2+Math.random()*-0.8,vy:(Math.random()-0.5)*0.6,a:0.8});
+    exhaust.push({x:cx+56,y:cy+9,vx: 2.2+Math.random()* 0.8,vy:(Math.random()-0.5)*0.6,a:0.8});
+  }
+  ctx.restore();
+}
+function drawExhaust(){
+  ctx.fillStyle='rgba(120,220,255,0.6)';
+  for(const p of exhaust){ p.x+=p.vx; p.y+=p.vy; p.a*=0.96; ctx.globalAlpha=p.a; ctx.fillRect(p.x,p.y,3,2); }
+  ctx.globalAlpha=1; exhaust = exhaust.filter(p=>p.a>0.05);
+}
+
+/* =============== Noise/Utils =============== */
+function lerp(a,b,x){return a+(b-a)*x;}
+function xorshift(seed){let x=seed|0||123456789;return()=>{x^=x<<13;x^=x>>>17;x^=x<<5;return (x>>>0)/4294967296}}
+function perlin1D(rng){const g=[];for(let i=0;i<1024;i++)g[i]=rng()*2-1;return x=>{const xi=Math.floor(x),xf=x-xi,u=xf*xf*(3-2*xf);const g0=g[xi&1023],g1=g[(xi+1)&1023];return lerp(g0*xf,g1*(xf-1),u);}}
+
+/* =============== Terrain & Surface =============== */
+let terrain=null;
+function buildTerrain(seed,surfaceTint){
+  const rng=xorshift(seed), per=perlin1D(rng);
+  const w=canvas.width/DPR, h=canvas.height/DPR, groundTop=Math.floor(h*0.72);
+  const craters=[]; let x=30; while(x<w-30){ const r=16+rng()*22, cx=x+10+rng()*10, cy=groundTop+6+rng()*10; craters.push({cx,cy,r}); x+=52+rng()*40; }
+  const rocks=[]; for(let i=0;i<Math.floor(w/24);i++){ rocks.push({x:10+rng()*(w-20),y:groundTop-2+rng()*8,w:4+rng()*12,h:3+rng()*7}); }
+  const base=surfaceTint, shade=[base[0]-45,base[1]-45,base[2]-45], light=[base[0]+28,base[1]+28,base[2]+28];
+  return {groundTop,craters,rocks,base,shade,light};
+}
+function drawLanding(cache,tint=[8,18,40], par=0){
+  const w=canvas.width/DPR, h=canvas.height/DPR;
+  const {groundTop,craters,rocks,base,shade,light}=cache;
+
+  drawStars(0.35,tint, par*0.6);
+
+  // horizon haze
+  const haze=ctx.createLinearGradient(0,groundTop-60,0,groundTop+120);
+  haze.addColorStop(0,'rgba(200,220,255,0.20)');
+  haze.addColorStop(1,'rgba(10,12,18,1)');
+  ctx.fillStyle=haze; ctx.fillRect(0,groundTop-60,w,180);
+
+  // ground with curvature + stronger parallax
+  const curve=0.018, camY = Math.sin(sway)*3;
+  ctx.save(); ctx.translate(par*0.9, camY);
+  for(let y=0;y<h-groundTop;y++){
+    const p=y/(h-groundTop);
+    const r=Math.floor(base[0]-20+p*40);
+    const g=Math.floor(base[1]-22+p*32);
+    const b=Math.floor(base[2]-18+p*26);
+    ctx.fillStyle=`rgb(${r},${g},${b})`;
+    const off=Math.sin(y*(Math.PI/(h-groundTop)))*w*curve;
+    ctx.fillRect(off, groundTop+y, w-2*off, 1);
+  }
+  // sun bloom
+  const sunX=w*0.52, sunY=groundTop+36;
+  for(let r=160;r>0;r-=10){ ctx.fillStyle='rgba(255,210,160,0.02)'; ctx.beginPath(); ctx.arc(sunX,sunY,r,0,Math.PI*2); ctx.fill(); }
+
+  // craters
+  for(const c of craters){
+    const grd=ctx.createRadialGradient(c.cx,c.cy,c.r*0.1,c.cx,c.cy,c.r);
+    grd.addColorStop(0,`rgb(${shade[0]},${shade[1]},${shade[2]})`);
+    grd.addColorStop(1,`rgb(${base[0]-15},${base[1]-15},${base[2]-15})`);
+    ctx.fillStyle=grd; ctx.beginPath(); ctx.ellipse(c.cx,c.cy,c.r*1.15,c.r*0.48,0,0,Math.PI*2); ctx.fill();
+
+    ctx.strokeStyle=`rgba(${light[0]},${light[1]},${light[2]},0.55)`; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(c.cx-3,c.cy-2,c.r*1.08,c.r*0.42,0,Math.PI*0.1,Math.PI*0.95); ctx.stroke();
+
+    ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(c.cx-8,c.cy+4,c.r*1.0,c.r*0.22,0,0,Math.PI*2); ctx.fill();
+  }
+
+  // rocks
+  for(const r of rocks){
+    ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.fillRect(Math.round(r.x+2),Math.round(r.y+2),Math.round(r.w),Math.round(r.h));
+    ctx.fillStyle=`rgb(${base[0]-25},${base[1]-25},${base[2]-25})`; ctx.fillRect(Math.round(r.x),Math.round(r.y),Math.round(r.w),Math.round(r.h));
+    ctx.fillStyle=`rgba(${light[0]},${light[1]},${light[2]},0.6)`; ctx.fillRect(Math.round(r.x),Math.round(r.y),Math.max(1,Math.round(r.w*0.35)),1);
+  }
+  ctx.restore();
+
+  // micro scanlines
+  ctx.globalAlpha=0.15; for(let i=groundTop;i<h;i+=2){ ctx.fillStyle='rgba(255,255,255,0.05)'; ctx.fillRect(0,i,w,1); }
+  ctx.globalAlpha=1;
+}
+
+/* =============== Atmosphere & wind & heat shimmer =============== */
+let dust=[];
+function initDust(){ const w=canvas.width/DPR,h=canvas.height/DPR; dust=Array.from({length:70},()=>({x:Math.random()*w,y:h*0.6+Math.random()*h*0.4,s:1+Math.random()*2,v:0.2+Math.random()*0.35,a:0.4+Math.random()*0.4})); }
+function drawDust(){
+  const w=canvas.width/DPR, h=canvas.height/DPR;
+  ctx.fillStyle='rgba(255,255,255,0.06)';
+  for(const p of dust){
+    p.x+=p.v; if(p.x>w)p.x=-5;
+    ctx.globalAlpha=p.a*(0.6+0.4*Math.sin((p.x+p.y+t*0.02)*0.02));
+    ctx.fillRect(p.x,p.y,p.s,p.s);
+  }
+  ctx.globalAlpha=1;
+}
+let windBands=[];
+function initWind(){
+  const w=canvas.width/DPR, h=canvas.height/DPR;
+  windBands = Array.from({length:3},(_,i)=>({
+    y:h*0.62 + i*32, x:Math.random()*w, w: w*0.4+Math.random()*w*0.2, speed: 0.6 + i*0.35
+  }));
+}
+function drawWind(){
+  const w=canvas.width/DPR;
+  ctx.globalAlpha=0.08;
+  ctx.fillStyle='#ffffff';
+  for(const band of windBands){
+    band.x += band.speed;
+    if(band.x > w+40){ band.x = -band.w-40; }
+    ctx.fillRect(band.x, band.y + Math.sin((band.x+t*0.01)*0.02)*4, band.w, 2);
+  }
+  ctx.globalAlpha=1;
+}
+function drawHeatShimmer(){
+  const w=canvas.width/DPR, h=canvas.height/DPR;
+  ctx.globalAlpha=0.05;
+  ctx.fillStyle='#ffffff';
+  const y = (Date.now()%2000)/2000 * (h*0.3) + h*0.6;
+  ctx.fillRect(0,y,w,10);
+  ctx.globalAlpha=1;
+}
+
+/* =============== Helmet & Thermometer =============== */
+function drawHelmetGlass(){ const w=canvas.width/DPR,h=canvas.height/DPR; const grad=ctx.createRadialGradient(w/2,h/2,h*0.1,w/2,h/2,h*0.9); grad.addColorStop(0,'rgba(255,255,255,0)'); grad.addColorStop(1,'rgba(255,255,255,0.07)'); ctx.fillStyle=grad; ctx.fillRect(0,0,w,h); }
+function drawThermometer(){
+  const x=30, y=canvas.height/DPR-200, w=30, h=160;
+  const grad=ctx.createLinearGradient(0,y,0,y+h); grad.addColorStop(0,"#00ffff"); grad.addColorStop(1,"#ff5500");
+  ctx.strokeStyle="#00ff66"; ctx.lineWidth=2; ctx.strokeRect(x,y,w,h);
+  const fillHeight=Math.min(h,(surfaceTemp/700)*h);
+  ctx.fillStyle=grad; ctx.fillRect(x+2,y+h-fillHeight,w-4,Math.max(0,fillHeight-2));
+  ctx.fillStyle="#00ff66"; ctx.font="12px monospace"; ctx.fillText(`${Math.round(surfaceTemp)}K`, x-2, y-6);
+}
+
+/* =============== Satellite & FX & Mission =============== */
+let sat=null;
+function placeSatellite(){ const w=canvas.width/DPR,h=canvas.height/DPR; sat={x:w*0.18,y:h*0.46, t:0, r:0}; }
+function removeSatellite(){ sat=null; }
+function drawSatellite(s){
+  s.t += 0.02; s.r += 0.01; const bob=Math.sin(s.t)*6; const px=s.x+lookOffset*0.25, py=s.y+bob;
+  ctx.save(); ctx.translate(px,py); ctx.rotate(Math.sin(s.r)*0.05);
+  ctx.fillStyle='#2d5cfa'; ctx.fillRect(-80,-10,60,20); ctx.fillRect(20,-10,60,20);
+  ctx.strokeStyle='rgba(255,255,255,0.35)'; ctx.strokeRect(-80,-10,60,20); ctx.strokeRect(20,-10,60,20);
+  ctx.fillStyle='rgba(255,255,255,0.15)'; for(let i=-60;i<-20;i+=10) ctx.fillRect(i,-10,2,20); for(let i=30;i<70;i+=10) ctx.fillRect(i,-10,2,20);
+  ctx.fillStyle='#c0c7d2'; ctx.fillRect(-15,-12,30,24); ctx.fillStyle='#7e8794'; ctx.fillRect(-12,-9,24,18);
+  ctx.fillStyle='#c0c7d2'; ctx.fillRect(0,-22,2,10); ctx.beginPath(); ctx.arc(10,-22,8,Math.PI*0.2,Math.PI*0.8); ctx.lineTo(10,-22); ctx.closePath(); ctx.fillStyle='#bcd4e6'; ctx.fill();
+  ctx.fillStyle=(Math.floor(Date.now()/300)%2)?'#00ff66':'rgba(0,255,100,0.3)'; ctx.fillRect(-2,10,4,4);
+  ctx.restore();
+}
+
+/* FX flags controlled by mission steps */
+let fx={plasma:false, shake:false, dustBurst:false, scan:false};
+function resetFX(){ fx={plasma:false,shake:false,dustBurst:false,scan:false}; }
+
+/* Mission toggles */
+const mission=document.getElementById('mission');
+function showMission(show){ mission.style.display = show ? 'block' : 'none'; }
+mission.querySelectorAll('.mstep').forEach(el=>{
+  el.addEventListener('click',()=>{
+    el.classList.toggle('done');
+    const id=+el.dataset.id;
+    const on = el.classList.contains('done');
+    // link effects
+    if(id===2){ fx.plasma = on; fx.shake = on; }
+    if(id===3){ if(on){ triggerDustBurst(); } }
+    if(id===4){ on ? placeSatellite() : removeSatellite(); }
+    if(id===5){ fx.scan = on; }
+  });
+});
+function setAllMission(off=false){
+  mission.querySelectorAll('.mstep').forEach(el=>{
+    el.classList.toggle('done', !off);
+  });
+  fx.plasma = !off; fx.shake = !off; if(!off) triggerDustBurst();
+  !off ? placeSatellite() : removeSatellite();
+  fx.scan = !off;
+}
+
+/* Dust burst once */
+let burstParticles=[];
+function triggerDustBurst(){
+  const w=canvas.width/DPR,h=canvas.height/DPR;
+  burstParticles=[];
+  for(let i=0;i<100;i++){
+    burstParticles.push({x:Math.random()*w,y:h*0.74+Math.random()*24,vx:(Math.random()-0.5)*1.8,vy:-Math.random()*2.0,a:0.7});
+  }
+  setTimeout(()=>{ burstParticles=[]; }, 1800);
+}
+function drawBurst(){
+  if(!burstParticles.length) return;
+  ctx.fillStyle='rgba(200,200,200,0.25)';
+  for(const p of burstParticles){
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.05; p.a*=0.985;
+    ctx.globalAlpha=p.a; ctx.fillRect(p.x,p.y,2,2);
+  }
+  ctx.globalAlpha=1;
+}
+
+/* =============== Scenes (visual only) =============== */
+function drawScene1EarthAlert(now){
+  const w=canvas.width/DPR,h=canvas.height/DPR, ex=w*0.5, ey=h*0.56, er=h*0.28;
+  const phase = Math.sin(now*0.004)*0.5+0.5;
+  ctx.fillStyle=`rgb(${Math.floor(40+80*phase)},0,0)`; ctx.fillRect(0,0,w,h);
+  for(let r=er+60;r>er;r-=12){ ctx.fillStyle='rgba(120,170,255,0.02)'; ctx.beginPath(); ctx.arc(ex,ey,r,0,Math.PI*2); ctx.fill(); }
+  const g=ctx.createRadialGradient(ex-er*0.3,ey-er*0.2,er*0.2,ex,ey,er); g.addColorStop(0,'#204a8a'); g.addColorStop(1,'#0a1e3e');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(ex,ey,er,0,Math.PI*2); ctx.fill();
+  // flicker caption (no text UI overall; this is minimal)
+  ctx.fillStyle= (Math.floor(now/300)%2)? 'rgba(255,80,80,0.9)' : 'rgba(255,80,80,0.35)';
+  ctx.font="14px monospace"; ctx.fillText("ASTEROID ALERT", 16, 28);
+}
+
+function drawScene2Panic(){
+  drawStars(0.2,[16,4,6],0);
+  ctx.fillStyle='rgba(180,0,0,0.25)'; ctx.fillRect(0,0,canvas.width/DPR,canvas.height/DPR);
+}
+
+function drawScene3Mission(){
+  drawStars(0.6,[8,18,40],0);
+  drawShipCool(canvas.width/DPR/2, canvas.height/DPR/2, 1.0, false);
+}
+
+function drawScene4Planetary(){
+  drawStars(0.35, world.skyTint, 0);
+  const w=canvas.width/DPR,h=canvas.height/DPR;
+  const cx=w*0.68, cy=h*0.52, R=90;
+  ctx.strokeStyle='rgba(0,255,120,0.35)'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(cx,cy,R,0,Math.PI*2); ctx.stroke();
+  ctx.globalAlpha=0.08; for(let i=-R;i<=R;i+=8){ const k=Math.sqrt(Math.max(0,R*R-i*i)); ctx.fillStyle='#00ff66'; ctx.fillRect(cx-k, cy+i, 2*k, 1); } ctx.globalAlpha=1;
+}
+
+function drawScene5Orbit(){
+  // Star center with orbiting planet (fixed ship)
+  const w=canvas.width/DPR, h=canvas.height/DPR;
+  drawStars(0.7, world.skyTint, lookOffset*0.1);
+  const sx=w*0.5, sy=h*0.55, SR=120;
+  drawStarBody(sx,sy,60); // the star
+  // ellipse path
+  ctx.strokeStyle='rgba(255,255,255,0.2)'; ctx.beginPath(); ctx.ellipse(sx,sy,240,110,0,0,Math.PI*2); ctx.stroke();
+  // planet moving
+  const theta = (Date.now()/1600) % (Math.PI*2);
+  const px = sx + Math.cos(theta)*240;
+  const py = sy + Math.sin(theta)*110;
+  drawBandPlanet(px,py,28,['#1e4ea8','#2e6fd1','#193564'],10);
+  // ship parked off to side
+  drawShipCool(w*0.15, h*0.15 + Math.sin(t*0.002)*8, 0.9, false);
+}
+
+function drawScene6Star(){
+  const w=canvas.width/DPR,h=canvas.height/DPR;
+  drawStars(0.15,[6,10,22],0);
+  drawStarBody(w*0.35,h*0.5,110);
+}
+
+function drawScene7Radiation(){
+  drawStars(0.35, world.skyTint, 0);
+  drawThermometer();
+}
+
+function drawScene8Journey(){
+  drawStars(2.2,[6,10,22], 0);
+  drawShipCool(canvas.width/DPR/2, canvas.height/DPR/2, 1.0, true);
+  drawExhaust();
+}
+
+function drawScene9Arrival(){
+  drawStars(0.9, world.skyTint, 0);
+  drawShipCool(canvas.width/DPR/2, canvas.height/DPR/2, 1.0, true);
+  drawExhaust();
+}
+
+function drawScene10Surface(){
+  if(!terrain) terrain=buildTerrain(world.seed, world.surfaceTint);
+  const par = lookOffset + Math.sin(sway)*8; // stronger parallax & sway
+  drawLanding(terrain, world.skyTint, par);
+  drawDust(); drawWind(); drawHeatShimmer();
+  drawHelmetGlass(); drawThermometer();
+  if(sat) drawSatellite(sat);
+  if(fx.plasma){ ctx.fillStyle='rgba(255,140,40,0.10)'; ctx.fillRect(0,0,canvas.width/DPR,canvas.height/DPR); }
+  if(fx.scan){ // sweep line
+    const w=canvas.width/DPR,h=canvas.height/DPR;
+    ctx.globalCompositeOperation='lighter';
+    ctx.fillStyle='rgba(120,255,160,0.06)';
+    const y=(Date.now()%1400)/1400*(h*0.28)+h*0.60;
+    ctx.fillRect(0,y,w,8);
+    ctx.globalCompositeOperation='source-over';
+  }
+  if(fx.shake){ ctx.save(); ctx.translate((Math.random()-0.5)*5,(Math.random()-0.5)*4); ctx.restore(); }
+  drawBurst();
+  // animate camera & temp
+  surfaceTemp += (targetTemp - surfaceTemp) * 0.02;
+}
+
+function drawScene11End(){
+  drawScene10Surface();
+  // title card minimal
+  ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.fillRect(0,0,canvas.width/DPR, 80);
+  ctx.fillStyle='#00ff66'; ctx.font="22px monospace"; ctx.fillText("EXOPLANET PROGRAM — W7-21", 20, 40);
+}
+
+/* =============== Main loop =============== */
+function frame(now){
+  const dt = now - last; last = now; t += dt;
+  ctx.clearRect(0,0,canvas.width/DPR,canvas.height/DPR);
+
+  switch(scene){
+    case 1: drawScene1EarthAlert(now); break;
+    case 2: drawScene2Panic(); break;
+    case 3: drawScene3Mission(); break;
+    case 4: drawScene4Planetary(); break;
+    case 5: drawScene5Orbit(); break;
+    case 6: drawScene6Star(); break;
+    case 7: drawScene7Radiation(); break;
+    case 8: drawScene8Journey(); break;
+    case 9: drawScene9Arrival(); break;
+    case 10: drawScene10Surface(); showMission(true); break;
+    case 11: drawScene11End(); showMission(true); break;
+  }
+
+  updateLook(dt);
+  requestAnimationFrame(frame);
+}
+
+/* =============== Boot =============== */
+function boot(){
+  resize(); resetFX(); showMission(false);
+  // default mission states when arriving: off until player clicks
+  setAllMission(true); // mark all as off visually (we set all boxes NOT done)
+  // Actually uncheck all
+  mission.querySelectorAll('.mstep').forEach(el=>el.classList.remove('done'));
+  requestAnimationFrame(ts=>{ last=ts; requestAnimationFrame(frame); });
+}
+boot();
+</script>
+</body>
+</html>
